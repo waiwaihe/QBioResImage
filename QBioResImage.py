@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
 
 def read_gray(path):
@@ -176,10 +176,26 @@ def oil_red_excel_text(results):
     return "\n".join(lines)
 
 
+BODIPY_MODES = (
+    "Red bright puncta",
+    "Total green-positive area",
+    "Dark circular objects",
+)
+
+BODIPY_MODE_DEFAULTS = {
+    "Red bright puncta": {"threshold": 30, "minimum_area": 5, "maximum_area": 0, "minimum_circularity": 0.0},
+    "Total green-positive area": {"threshold": 35, "minimum_area": 1, "maximum_area": 0, "minimum_circularity": 0.0},
+    "Dark circular objects": {"threshold": 20, "minimum_area": 100, "maximum_area": 5000, "minimum_circularity": 0.45},
+}
+
 BODIPY_HEADERS = [
-    "File name", "Punctum ID", "Punctum area (px²)", "Punctum area (µm²)", "Centroid X (px)", "Centroid Y (px)",
-    "Bounding box (X0,Y0,X1,Y1)", "Mean red-dominance score", "Puncta count", "Total puncta area (px²)",
-    "Total puncta area (µm²)", "Image area fraction (%)", "Red threshold", "Minimum punctum area (px²)", "Pixel size (µm/px)",
+    "File name", "Detection mode", "Object ID", "Object area (px²)", "Object area (µm²)",
+    "Centroid X (px)", "Centroid Y (px)", "Bounding box (X0,Y0,X1,Y1)",
+    "Mean intensity / score", "Min intensity / score", "Max intensity / score",
+    "IntDen", "RawIntDen", "Circularity", "Object count", "Total object area (px²)",
+    "Total object area (µm²)", "Image area fraction (%)", "Detection threshold",
+    "Minimum object area (px²)", "Maximum object area (px²; 0=no limit)",
+    "Minimum circularity", "Pixel size (µm/px)",
 ]
 
 
@@ -208,41 +224,128 @@ def _connected_components(mask, minimum_area):
     return components
 
 
-def analyze_bodipy(path, red_threshold=30, minimum_area=5, micron_per_pixel=0.0):
-    """Measure individual red-dominant fluorescent objects and their combined area."""
-    if not 0 <= red_threshold <= 255:
-        raise ValueError("The red threshold must be between 0 and 255.")
+def _bodipy_detection_score(raw, detection_mode):
+    """Return a 0–255 object score and a support mask for the selected BODIPY mode."""
+    if detection_mode == "Red bright puncta":
+        score = raw[..., 0].astype(np.int16) - np.maximum(raw[..., 1], raw[..., 2]).astype(np.int16)
+        return np.clip(score, 0, 255).astype(np.uint8), np.ones(raw.shape[:2], dtype=bool)
+
+    green = Image.fromarray(raw[..., 1], mode="L").filter(ImageFilter.MedianFilter(size=3))
+    if detection_mode == "Total green-positive area":
+        # Measure the complete threshold-positive green-channel area. No local
+        # background subtraction or object-size filtering is applied.
+        return raw[..., 1].copy(), np.ones(raw.shape[:2], dtype=bool)
+
+    if detection_mode == "Dark circular objects":
+        smoothed = np.asarray(green.filter(ImageFilter.GaussianBlur(radius=1.5)), dtype=np.int16)
+        background = np.asarray(green.filter(ImageFilter.GaussianBlur(radius=18.0)), dtype=np.int16)
+        score = background - smoothed
+        # Exclude extracellular black regions before connected-component analysis.
+        support_floor = max(20, int(np.percentile(background, 35)))
+        return np.clip(score, 0, 255).astype(np.uint8), background >= support_floor
+
+    raise ValueError(f"Unknown BODIPY detection mode: {detection_mode}")
+
+
+def _component_circularity(ys, xs):
+    """Estimate 4-neighbour digital circularity for one connected component."""
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    local = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+    local[ys - y0, xs - x0] = True
+    padded = np.pad(local, 1, constant_values=False)
+    perimeter = int(
+        (local & ~padded[:-2, 1:-1]).sum()
+        + (local & ~padded[2:, 1:-1]).sum()
+        + (local & ~padded[1:-1, :-2]).sum()
+        + (local & ~padded[1:-1, 2:]).sum()
+    )
+    if perimeter <= 0:
+        return 0.0
+    return float(min(1.0, 4.0 * np.pi * len(ys) / (perimeter * perimeter)))
+
+
+def analyze_bodipy(path, threshold=30, minimum_area=5, micron_per_pixel=0.0,
+                   detection_mode="Red bright puncta", maximum_area=0,
+                   minimum_circularity=0.0):
+    """Measure BODIPY-positive area/intensity or discrete image objects."""
+    if detection_mode not in BODIPY_MODES:
+        raise ValueError("Select a valid BODIPY detection mode.")
+    if not 0 <= threshold <= 255:
+        raise ValueError("The detection threshold must be between 0 and 255.")
     if minimum_area < 1:
-        raise ValueError("The minimum punctum area must be at least 1 px².")
+        raise ValueError("The minimum object area must be at least 1 px².")
+    if maximum_area < 0 or (maximum_area and maximum_area < minimum_area):
+        raise ValueError("Maximum area must be 0 (no limit) or at least the minimum area.")
+    if not 0 <= minimum_circularity <= 1:
+        raise ValueError("Minimum circularity must be between 0 and 1.")
     if micron_per_pixel < 0:
         raise ValueError("Pixel size cannot be negative; enter 0 if unknown.")
 
     with Image.open(path) as image:
         rgb_image = image.convert("RGB")
-        raw = np.asarray(rgb_image).astype(np.int16)
+        raw = np.asarray(rgb_image).astype(np.uint8)
     height, width = raw.shape[:2]
-    red_score = raw[..., 0] - np.maximum(raw[..., 1], raw[..., 2])
-    initial_mask = red_score >= red_threshold
-    components = _connected_components(initial_mask, minimum_area)
+    detection_score, support_mask = _bodipy_detection_score(raw, detection_mode)
+    initial_mask = (detection_score >= threshold) & support_mask
+    total_green_mode = detection_mode == "Total green-positive area"
+    components = [] if total_green_mode else _connected_components(initial_mask, minimum_area)
 
-    kept_mask = np.zeros((height, width), dtype=bool)
+    kept_mask = initial_mask.copy() if total_green_mode else np.zeros((height, width), dtype=bool)
     spots = []
     calibrated = micron_per_pixel > 0
     area_factor = micron_per_pixel ** 2 if calibrated else 0.0
-    for spot_id, pixels in enumerate(components, start=1):
+    for pixels in components:
         ys = np.fromiter((pixel[0] for pixel in pixels), dtype=np.int32)
         xs = np.fromiter((pixel[1] for pixel in pixels), dtype=np.int32)
-        kept_mask[ys, xs] = True
         area_pixels = int(len(pixels))
+        if maximum_area and area_pixels > maximum_area:
+            continue
+        circularity = _component_circularity(ys, xs)
+        if circularity < minimum_circularity:
+            continue
+        kept_mask[ys, xs] = True
+        values = detection_score[ys, xs].astype(np.float64)
+        raw_intden = float(values.sum())
         spots.append({
-            "spot_id": spot_id,
+            "spot_id": len(spots) + 1,
             "area_pixels": area_pixels,
             "area_um2": area_pixels * area_factor if calibrated else None,
             "centroid_x": float(xs.mean()),
             "centroid_y": float(ys.mean()),
             "bbox": (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1),
-            "mean_red_score": float(red_score[ys, xs].mean()),
+            "mean_score": float(values.mean()),
+            "min_score": float(values.min()),
+            "max_score": float(values.max()),
+            "intden": raw_intden * area_factor if calibrated else raw_intden,
+            "raw_intden": raw_intden,
+            "circularity": circularity,
         })
+
+    if total_green_mode:
+        ys, xs = np.nonzero(kept_mask)
+        if len(ys):
+            area_pixels = int(len(ys))
+            # For total green-positive area, intensity statistics are calculated
+            # from the original green channel, matching the thresholded-channel
+            # measurement used by the confocal module and ImageJ Measure.
+            values = raw[..., 1][kept_mask].astype(np.float64)
+            raw_intden = float(values.sum())
+            spots.append({
+                "spot_id": "TOTAL",
+                "area_pixels": area_pixels,
+                "area_um2": area_pixels * area_factor if calibrated else None,
+                "centroid_x": float(xs.mean()),
+                "centroid_y": float(ys.mean()),
+                "bbox": (0, 0, width, height),
+                "mean_score": float(values.mean()),
+                "min_score": float(values.min()),
+                "max_score": float(values.max()),
+                "intden": raw_intden * area_factor if calibrated else raw_intden,
+                "raw_intden": raw_intden,
+                "circularity": None,
+                "summary_only": True,
+            })
 
     total_pixels = int(kept_mask.sum())
     total_um2 = total_pixels * area_factor if calibrated else None
@@ -253,19 +356,33 @@ def analyze_bodipy(path, red_threshold=30, minimum_area=5, micron_per_pixel=0.0)
         for dx in range(3):
             interior &= padded[dy:dy + height, dx:dx + width]
     boundary = kept_mask & ~interior
-    preview[boundary] = (255, 255, 0)
+    annotation_color = {
+        "Red bright puncta": (255, 215, 0),
+        "Total green-positive area": (255, 0, 255),
+        "Dark circular objects": (0, 255, 255),
+    }[detection_mode]
+    if total_green_mode:
+        selected = preview[kept_mask].astype(np.float32)
+        tint = np.asarray(annotation_color, dtype=np.float32)
+        preview[kept_mask] = np.clip(selected * 0.68 + tint * 0.32, 0, 255).astype(np.uint8)
+    preview[boundary] = annotation_color
     overlay = Image.fromarray(preview, mode="RGB")
     pen = ImageDraw.Draw(overlay)
     for spot in spots:
+        if spot.get("summary_only"):
+            continue
         x0, y0, x1, y1 = spot["bbox"]
-        pen.rectangle((x0, y0, x1 - 1, y1 - 1), outline=(255, 215, 0), width=1)
-        pen.text((x0 + 1, max(0, y0 - 10)), str(spot["spot_id"]), fill=(255, 255, 0),
+        pen.rectangle((x0, y0, x1 - 1, y1 - 1), outline=annotation_color, width=1)
+        pen.text((x0 + 1, max(0, y0 - 10)), str(spot["spot_id"]), fill=annotation_color,
                  stroke_width=1, stroke_fill=(0, 0, 0))
 
     return {
         "path": str(path), "file": Path(path).name, "width": width, "height": height,
-        "red_threshold": red_threshold, "minimum_area": minimum_area,
-        "micron_per_pixel": micron_per_pixel, "spots": spots, "spot_count": len(spots),
+        "detection_mode": detection_mode, "threshold": threshold, "minimum_area": minimum_area,
+        "maximum_area": maximum_area, "minimum_circularity": minimum_circularity,
+        "micron_per_pixel": micron_per_pixel, "spots": spots,
+        "spot_count": None if total_green_mode else len(spots),
+        "summary_only": total_green_mode,
         "total_pixels": total_pixels, "total_um2": total_um2,
         "area_fraction": total_pixels / (width * height) * 100.0,
         "overlay": overlay,
@@ -279,14 +396,18 @@ def bodipy_excel_text(results, selected_rows=None):
     lines = ["\t".join(BODIPY_HEADERS)]
     for result, spot in rows:
         lines.append("\t".join([
-            result["file"], str(spot["spot_id"]), str(spot["area_pixels"]),
+            result["file"], result["detection_mode"], str(spot["spot_id"]), str(spot["area_pixels"]),
             "" if spot["area_um2"] is None else f'{spot["area_um2"]:.3f}',
             f'{spot["centroid_x"]:.2f}', f'{spot["centroid_y"]:.2f}',
-            ",".join(str(value) for value in spot["bbox"]), f'{spot["mean_red_score"]:.3f}',
-            str(result["spot_count"]), str(result["total_pixels"]),
+            ",".join(str(value) for value in spot["bbox"]), f'{spot["mean_score"]:.3f}',
+            f'{spot["min_score"]:.3f}', f'{spot["max_score"]:.3f}',
+            f'{spot["intden"]:.3f}', f'{spot["raw_intden"]:.3f}',
+            "" if spot["circularity"] is None else f'{spot["circularity"]:.4f}',
+            "" if result["spot_count"] is None else str(result["spot_count"]), str(result["total_pixels"]),
             "" if result["total_um2"] is None else f'{result["total_um2"]:.3f}',
-            f'{result["area_fraction"]:.3f}', str(result["red_threshold"]),
-            str(result["minimum_area"]), f'{result["micron_per_pixel"]:.6g}',
+            f'{result["area_fraction"]:.3f}', str(result["threshold"]),
+            str(result["minimum_area"]), str(result["maximum_area"]),
+            f'{result["minimum_circularity"]:.4f}', f'{result["micron_per_pixel"]:.6g}',
         ]))
     return "\n".join(lines)
 
@@ -312,7 +433,7 @@ class WBApp:
                         command=self.switch_mode).pack(side="left", padx=5)
         ttk.Radiobutton(mode_bar, text="Oil Red O staining", value="oil_red", variable=self.mode,
                         command=self.switch_mode).pack(side="left", padx=5)
-        ttk.Radiobutton(mode_bar, text="BODIPY puncta", value="bodipy", variable=self.mode,
+        ttk.Radiobutton(mode_bar, text="BODIPY objects", value="bodipy", variable=self.mode,
                         command=self.switch_mode).pack(side="left", padx=5)
         controls = ttk.Frame(root, padding=10)
         controls.pack(fill="x")
@@ -497,42 +618,70 @@ class WBApp:
 
     def build_bodipy_ui(self):
         controls = ttk.Frame(self.root, padding=10)
-        ttk.Button(controls, text="Open BODIPY images", command=self.open_bodipy_files).pack(side="left", padx=4)
-        ttk.Label(controls, text="Red threshold").pack(side="left", padx=(12, 3))
+        primary = ttk.Frame(controls)
+        primary.pack(fill="x")
+        secondary = ttk.Frame(controls)
+        secondary.pack(fill="x", pady=(7, 0))
+        ttk.Button(primary, text="Open BODIPY images", command=self.open_bodipy_files).pack(side="left", padx=4)
+        ttk.Label(primary, text="Detection mode").pack(side="left", padx=(12, 3))
+        self.bodipy_detection_mode = tk.StringVar(value=BODIPY_MODES[0])
+        mode_box = ttk.Combobox(primary, textvariable=self.bodipy_detection_mode,
+                                values=BODIPY_MODES, state="readonly", width=22)
+        mode_box.pack(side="left")
+        mode_box.bind("<<ComboboxSelected>>", self.on_bodipy_mode_changed)
+        ttk.Label(primary, text="Detection threshold").pack(side="left", padx=(12, 3))
         self.bodipy_threshold = tk.IntVar(value=30)
-        ttk.Spinbox(controls, from_=0, to=255, width=5,
+        ttk.Spinbox(primary, from_=0, to=255, width=5,
                     textvariable=self.bodipy_threshold).pack(side="left")
-        ttk.Label(controls, text="Minimum area (px²)").pack(side="left", padx=(12, 3))
+        ttk.Label(primary, text="Minimum area (px²)").pack(side="left", padx=(12, 3))
         self.bodipy_min_area = tk.IntVar(value=5)
-        ttk.Spinbox(controls, from_=1, to=100000, width=7,
-                    textvariable=self.bodipy_min_area).pack(side="left")
-        ttk.Label(controls, text="Pixel size (µm/px; 0 if unknown)").pack(side="left", padx=(12, 3))
+        self.bodipy_min_area_spin = ttk.Spinbox(primary, from_=1, to=100000, width=7,
+                                                textvariable=self.bodipy_min_area)
+        self.bodipy_min_area_spin.pack(side="left")
+        ttk.Label(primary, text="Maximum area (px²; 0=no limit)").pack(side="left", padx=(12, 3))
+        self.bodipy_max_area = tk.IntVar(value=0)
+        self.bodipy_max_area_spin = ttk.Spinbox(primary, from_=0, to=10000000, width=8,
+                                                textvariable=self.bodipy_max_area)
+        self.bodipy_max_area_spin.pack(side="left")
+        ttk.Label(primary, text="Minimum circularity (0–1)").pack(side="left", padx=(12, 3))
+        self.bodipy_min_circularity = tk.DoubleVar(value=0.0)
+        self.bodipy_min_circularity_spin = ttk.Spinbox(
+            primary, from_=0.0, to=1.0, increment=0.05, width=6,
+            textvariable=self.bodipy_min_circularity,
+        )
+        self.bodipy_min_circularity_spin.pack(side="left")
+        ttk.Label(secondary, text="Pixel size (µm/px; 0 if unknown)").pack(side="left", padx=(4, 3))
         self.bodipy_micron_per_pixel = tk.DoubleVar(value=0.0)
-        ttk.Entry(controls, width=8, textvariable=self.bodipy_micron_per_pixel).pack(side="left")
-        ttk.Button(controls, text="Reanalyze with current settings", command=self.reanalyze_bodipy).pack(side="left", padx=8)
-        ttk.Button(controls, text="Clear", command=self.clear_bodipy).pack(side="left", padx=4)
+        ttk.Entry(secondary, width=8, textvariable=self.bodipy_micron_per_pixel).pack(side="left")
+        ttk.Button(secondary, text="Reanalyze with current settings", command=self.reanalyze_bodipy).pack(side="left", padx=8)
+        ttk.Button(secondary, text="Clear", command=self.clear_bodipy).pack(side="left", padx=4)
 
         actions = ttk.Frame(self.root, padding=(10, 0, 10, 8))
-        ttk.Button(actions, text="Copy selected puncta", command=self.copy_bodipy_selected).pack(side="left", padx=4)
-        ttk.Button(actions, text="Copy all puncta", command=self.copy_bodipy_all).pack(side="left", padx=4)
+        ttk.Button(actions, text="Copy selected rows", command=self.copy_bodipy_selected).pack(side="left", padx=4)
+        ttk.Button(actions, text="Copy all rows", command=self.copy_bodipy_all).pack(side="left", padx=4)
         ttk.Button(actions, text="Export CSV", command=self.export_bodipy).pack(side="left", padx=4)
         ttk.Button(actions, text="Save annotated preview", command=self.save_bodipy_preview).pack(side="left", padx=4)
         self.bodipy_status = tk.StringVar(
-            value="Import RGB images. Default: red-dominance score >= 30 and minimum area 5 px²."
+            value="Select red puncta, total green-positive area, or dark circular objects, then import RGB images."
         )
         ttk.Label(actions, textvariable=self.bodipy_status).pack(side="left", padx=16)
 
         self.bodipy_canvas = tk.Canvas(self.root, bg="#111111", height=380, highlightthickness=1)
         table_frame = ttk.Frame(self.root, padding=(12, 4, 12, 12))
-        columns = ("file", "spot", "area_px", "area_um", "centroid", "bbox", "mean_score",
-                   "count", "total_px", "total_um", "fraction")
+        columns = ("file", "mode", "spot", "area_px", "area_um", "centroid", "bbox", "mean_score",
+                   "min_score", "max_score", "intden", "raw_intden", "circularity", "count",
+                   "total_px", "total_um", "fraction")
         self.bodipy_table = ttk.Treeview(table_frame, columns=columns, show="headings",
                                          height=9, selectmode="extended")
         definitions = (
-            ("file", "File name", 230), ("spot", "Punctum ID", 75),
-            ("area_px", "Punctum area (px²)", 105), ("area_um", "Punctum area (µm²)", 110),
+            ("file", "File name", 210), ("mode", "Detection mode", 145), ("spot", "Object ID", 70),
+            ("area_px", "Object area (px²)", 100), ("area_um", "Object area (µm²)", 105),
             ("centroid", "Centroid X,Y", 105), ("bbox", "Bounding box", 130),
-            ("mean_score", "Mean red-dominance score", 115), ("count", "Total count", 70),
+            ("mean_score", "Mean intensity / score", 120),
+            ("min_score", "Min", 70), ("max_score", "Max", 70),
+            ("intden", "IntDen", 105), ("raw_intden", "RawIntDen", 110),
+            ("circularity", "Circularity", 80),
+            ("count", "Total count", 70),
             ("total_px", "Total area (px²)", 105), ("total_um", "Total area (µm²)", 110),
             ("fraction", "Area fraction", 85),
         )
@@ -553,6 +702,24 @@ class WBApp:
         self.bodipy_table.bind("<Control-a>", self.select_all_bodipy)
         self.bodipy_table.bind("<Control-A>", self.select_all_bodipy)
         self.bodipy_widgets = [controls, actions, self.bodipy_canvas, table_frame]
+
+    def on_bodipy_mode_changed(self, _event=None):
+        mode = self.bodipy_detection_mode.get()
+        defaults = BODIPY_MODE_DEFAULTS[mode]
+        self.bodipy_threshold.set(defaults["threshold"])
+        self.bodipy_min_area.set(defaults["minimum_area"])
+        self.bodipy_max_area.set(defaults["maximum_area"])
+        self.bodipy_min_circularity.set(defaults["minimum_circularity"])
+        filter_state = "disabled" if mode == "Total green-positive area" else "normal"
+        self.bodipy_min_area_spin.configure(state=filter_state)
+        self.bodipy_max_area_spin.configure(state=filter_state)
+        self.bodipy_min_circularity_spin.configure(state=filter_state)
+        notes = {
+            "Red bright puncta": "Detects red-dominant fluorescent puncta.",
+            "Total green-positive area": "Measures area, Mean, Min, Max, IntDen and RawIntDen for every green-channel pixel at or above the threshold; object filters are ignored.",
+            "Dark circular objects": "Detects locally dark, approximately circular objects inside green-positive regions.",
+        }
+        self.bodipy_status.set(notes[mode] + " Adjust the overlay before accepting results.")
 
     def switch_mode(self):
         for widget in getattr(self, "wb_widgets", []):
@@ -1065,13 +1232,20 @@ class WBApp:
             messagebox.showinfo("Information", "Import BODIPY images first.")
             return
         try:
+            detection_mode = self.bodipy_detection_mode.get()
             threshold = self.bodipy_threshold.get()
             minimum_area = self.bodipy_min_area.get()
+            maximum_area = self.bodipy_max_area.get()
+            minimum_circularity = self.bodipy_min_circularity.get()
             micron_per_pixel = self.bodipy_micron_per_pixel.get()
             if not 0 <= threshold <= 255:
-                raise ValueError("The red threshold must be between 0 and 255.")
+                raise ValueError("The detection threshold must be between 0 and 255.")
             if minimum_area < 1:
-                raise ValueError("The minimum punctum area must be at least 1 px².")
+                raise ValueError("The minimum object area must be at least 1 px².")
+            if maximum_area < 0 or (maximum_area and maximum_area < minimum_area):
+                raise ValueError("Maximum area must be 0 (no limit) or at least the minimum area.")
+            if not 0 <= minimum_circularity <= 1:
+                raise ValueError("Minimum circularity must be between 0 and 1.")
             if micron_per_pixel < 0:
                 raise ValueError("Pixel size cannot be negative; enter 0 if unknown.")
         except (tk.TclError, ValueError) as error:
@@ -1081,7 +1255,11 @@ class WBApp:
         results, failures = [], []
         for path in self.bodipy_paths:
             try:
-                results.append(analyze_bodipy(path, threshold, minimum_area, micron_per_pixel))
+                results.append(analyze_bodipy(
+                    path, threshold, minimum_area, micron_per_pixel,
+                    detection_mode=detection_mode, maximum_area=maximum_area,
+                    minimum_circularity=minimum_circularity,
+                ))
             except Exception as error:
                 failures.append(f"{Path(path).name}: {error}")
         self.bodipy_results = results
@@ -1097,12 +1275,16 @@ class WBApp:
         for result in self.bodipy_results:
             for spot in result["spots"]:
                 self.bodipy_rows.append((result, spot))
+                circularity_text = "—" if spot["circularity"] is None else f'{spot["circularity"]:.4f}'
+                count_text = "—" if result["spot_count"] is None else result["spot_count"]
                 self.bodipy_table.insert("", "end", values=(
-                    result["file"], spot["spot_id"], f'{spot["area_pixels"]:,}',
+                    result["file"], result["detection_mode"], spot["spot_id"], f'{spot["area_pixels"]:,}',
                     "—" if spot["area_um2"] is None else f'{spot["area_um2"]:.3f}',
                     f'{spot["centroid_x"]:.2f}, {spot["centroid_y"]:.2f}',
                     ",".join(str(value) for value in spot["bbox"]),
-                    f'{spot["mean_red_score"]:.3f}', result["spot_count"],
+                    f'{spot["mean_score"]:.3f}', f'{spot["min_score"]:.3f}',
+                    f'{spot["max_score"]:.3f}', f'{spot["intden"]:.3f}',
+                    f'{spot["raw_intden"]:.3f}', circularity_text, count_text,
                     f'{result["total_pixels"]:,}',
                     "—" if result["total_um2"] is None else f'{result["total_um2"]:.3f}',
                     f'{result["area_fraction"]:.3f}%',
@@ -1137,10 +1319,19 @@ class WBApp:
         area_text = f'{result["total_pixels"]:,} px²'
         if result["total_um2"] is not None:
             area_text += f' / {result["total_um2"]:.3f} µm²'
-        self.bodipy_status.set(
-            f'{result["file"]} · Puncta: {result["spot_count"]} · Total area: {area_text} · '
-            f'Area fraction {result["area_fraction"]:.3f}%'
-        )
+        if result.get("summary_only"):
+            summary = result["spots"][0]
+            self.bodipy_status.set(
+                f'{result["file"]} · Total green-positive area: {area_text} · '
+                f'Area fraction {result["area_fraction"]:.3f}% · Mean {summary["mean_score"]:.3f} · '
+                f'IntDen {summary["intden"]:.3f} · RawIntDen {summary["raw_intden"]:.0f} · '
+                f'Green threshold ≥ {result["threshold"]}'
+            )
+        else:
+            self.bodipy_status.set(
+                f'{result["file"]} · {result["detection_mode"]} · Objects: {result["spot_count"]} · '
+                f'Total area: {area_text} · Area fraction {result["area_fraction"]:.3f}%'
+            )
 
     def selected_bodipy_rows(self):
         selected = set(self.bodipy_table.selection())
@@ -1151,13 +1342,13 @@ class WBApp:
 
     def copy_bodipy_rows(self, rows):
         if not rows:
-            messagebox.showinfo("Information", "There are no BODIPY puncta results to copy.")
+            messagebox.showinfo("Information", "There are no BODIPY results to copy.")
             return
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(bodipy_excel_text(self.bodipy_results, rows))
             self.root.update()
-            self.bodipy_status.set(f"Copied {len(rows)} puncta. Select a starting cell in Excel and press Ctrl+V.")
+            self.bodipy_status.set(f"Copied {len(rows)} result rows. Select a starting cell in Excel and press Ctrl+V.")
         except tk.TclError as error:
             messagebox.showerror("Copy failed", str(error))
 
@@ -1178,7 +1369,7 @@ class WBApp:
             return
         path = filedialog.asksaveasfilename(
             defaultextension=".csv",
-            initialfile=f"BODIPY_puncta_area_threshold{self.bodipy_threshold.get()}_results.csv",
+            initialfile=f"BODIPY_{self.bodipy_detection_mode.get().replace(' ', '_')}_threshold{self.bodipy_threshold.get()}_results.csv",
             filetypes=[("CSV files", "*.csv")],
         )
         if not path:
@@ -1189,17 +1380,22 @@ class WBApp:
                 writer.writerow(BODIPY_HEADERS)
                 for result, spot in self.bodipy_rows:
                     writer.writerow([
-                        result["file"], spot["spot_id"], spot["area_pixels"],
+                        result["file"], result["detection_mode"], spot["spot_id"], spot["area_pixels"],
                         "" if spot["area_um2"] is None else round(spot["area_um2"], 3),
                         round(spot["centroid_x"], 2), round(spot["centroid_y"], 2),
                         ",".join(str(value) for value in spot["bbox"]),
-                        round(spot["mean_red_score"], 3), result["spot_count"],
+                        round(spot["mean_score"], 3),
+                        round(spot["min_score"], 3), round(spot["max_score"], 3),
+                        round(spot["intden"], 3), round(spot["raw_intden"], 3),
+                        "" if spot["circularity"] is None else round(spot["circularity"], 4),
+                        "" if result["spot_count"] is None else result["spot_count"],
                         result["total_pixels"],
                         "" if result["total_um2"] is None else round(result["total_um2"], 3),
-                        round(result["area_fraction"], 3), result["red_threshold"],
-                        result["minimum_area"], result["micron_per_pixel"],
+                        round(result["area_fraction"], 3), result["threshold"],
+                        result["minimum_area"], result["maximum_area"],
+                        round(result["minimum_circularity"], 4), result["micron_per_pixel"],
                     ])
-            messagebox.showinfo("Export complete", f"Per-punctum and total-area results: {path}")
+            messagebox.showinfo("Export complete", f"BODIPY area, intensity and object results: {path}")
         except Exception as error:
             messagebox.showerror("Export failed", str(error))
 
@@ -1211,7 +1407,7 @@ class WBApp:
         result = self.bodipy_results[index]
         path = filedialog.asksaveasfilename(
             defaultextension=".png",
-            initialfile=f'{Path(result["file"]).stem}_BODIPY_puncta_annotated.png',
+            initialfile=f'{Path(result["file"]).stem}_BODIPY_objects_annotated.png',
             filetypes=[("PNG images", "*.png")],
         )
         if not path:
@@ -1231,6 +1427,36 @@ if __name__ == "__main__":
         for test_path in test_paths:
             tested = analyze_confocal(test_path, "Red (1/3)", 45, 255)
             if tested["selected_pixels"] <= 0 or tested["raw_intden"] <= 0:
+                raise SystemExit(3)
+        raise SystemExit(0)
+    if "--self-test-bodipy-green" in sys.argv:
+        test_paths = [value for value in sys.argv[1:] if value != "--self-test-bodipy-green"]
+        if not test_paths:
+            raise SystemExit(2)
+        defaults = BODIPY_MODE_DEFAULTS["Total green-positive area"]
+        for test_path in test_paths:
+            tested = analyze_bodipy(
+                test_path, defaults["threshold"], defaults["minimum_area"], 0.0,
+                detection_mode="Total green-positive area", maximum_area=defaults["maximum_area"],
+                minimum_circularity=defaults["minimum_circularity"],
+            )
+            summary = tested["spots"][0] if tested["spots"] else None
+            if (tested["total_pixels"] <= 0 or tested["area_fraction"] <= 0 or summary is None
+                    or summary["raw_intden"] <= 0 or summary["intden"] <= 0):
+                raise SystemExit(3)
+        raise SystemExit(0)
+    if "--self-test-bodipy-dark" in sys.argv:
+        test_paths = [value for value in sys.argv[1:] if value != "--self-test-bodipy-dark"]
+        if not test_paths:
+            raise SystemExit(2)
+        defaults = BODIPY_MODE_DEFAULTS["Dark circular objects"]
+        for test_path in test_paths:
+            tested = analyze_bodipy(
+                test_path, defaults["threshold"], defaults["minimum_area"], 0.0,
+                detection_mode="Dark circular objects", maximum_area=defaults["maximum_area"],
+                minimum_circularity=defaults["minimum_circularity"],
+            )
+            if tested["spot_count"] <= 0 or tested["total_pixels"] <= 0:
                 raise SystemExit(3)
         raise SystemExit(0)
     if "--self-test-bodipy" in sys.argv:
